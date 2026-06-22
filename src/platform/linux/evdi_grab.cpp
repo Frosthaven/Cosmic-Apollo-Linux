@@ -1657,7 +1657,12 @@ namespace platf {
         // but we still avoid the log spam by checking here.
         auto next_scale_save = std::chrono::steady_clock::now() +
                                 std::chrono::seconds(5);
-        double last_known_scale = 0.0;
+        // Shared so the detached scale-poll thread (below) can update it.
+        auto last_known_scale = std::make_shared<std::atomic<double>>(0.0);
+        // Guards against overlapping cosmic-randr polls: read_evdi_scale
+        // popen()s cosmic-randr (up to 3s) and now runs off-thread so it
+        // never stalls the capture loop; only one poll is in flight at a time.
+        auto scale_poll_in_flight = std::make_shared<std::atomic<bool>>(false);
         // The connect-time atomic mode+scale apply runs in a detached
         // thread (see the 1.5s gate's no-physicals / split-disable
         // branches). That thread can take up to ~8s when cosmic-comp is
@@ -1695,17 +1700,31 @@ namespace platf {
           // doesn't trigger writes for the wrong reason.
           if (disable_check_done && now >= next_scale_save &&
               scale_apply_done->load(std::memory_order_acquire) &&
-              !client_uuid_.empty() && !evdi_output_name_.empty()) {
+              !client_uuid_.empty() && !evdi_output_name_.empty() &&
+              !scale_poll_in_flight->exchange(true, std::memory_order_acq_rel)) {
             next_scale_save = now + std::chrono::seconds(5);
-            auto cur = read_evdi_scale(evdi_output_name_);
-            if (cur && *cur > 0.0 && *cur != last_known_scale) {
-              if (nvhttp::update_client_evdi_scale(client_uuid_, requested_width_, requested_height_, *cur)) {
-                BOOST_LOG(info) << "[evdi_grab] EVDI scale changed to " << *cur
-                                << " — saved for client " << client_uuid_
-                                << " @ " << requested_width_ << "x" << requested_height_;
-                last_known_scale = *cur;
+            // read_evdi_scale popen()s cosmic-randr (up to 3s). Running it
+            // inline stalled the capture loop every 5s, dropping a frame.
+            // Do it on a detached thread that copies everything by value; the
+            // in-flight flag (cleared at the end) keeps it to one poll at a
+            // time. read_evdi_scale + update_client_evdi_scale are both
+            // file/namespace-scope and already called from detached threads.
+            std::thread([uuid = client_uuid_, evdi = evdi_output_name_,
+                         w = requested_width_, h = requested_height_,
+                         last = last_known_scale,
+                         inflight = scale_poll_in_flight]() {
+              auto cur = read_evdi_scale(evdi);
+              if (cur && *cur > 0.0 &&
+                  *cur != last->load(std::memory_order_acquire)) {
+                if (nvhttp::update_client_evdi_scale(uuid, w, h, *cur)) {
+                  BOOST_LOG(info) << "[evdi_grab] EVDI scale changed to " << *cur
+                                  << " — saved for client " << uuid
+                                  << " @ " << w << "x" << h;
+                  last->store(*cur, std::memory_order_release);
+                }
               }
-            }
+              inflight->store(false, std::memory_order_release);
+            }).detach();
           }
 
           // Time-only streaming-detection gate.
