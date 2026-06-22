@@ -1459,11 +1459,14 @@ namespace nvhttp {
       return;
     }
 
-    // Newer Moonlight clients send localAudioPlayMode on /resume too,
-    // so we should use it if it's present in the args and there are
-    // no active sessions we could be interfering with.
+    // Newer Moonlight clients send localAudioPlayMode on /resume too.
+    // Honor it whenever it's present: this is how the client communicates
+    // "mute host PC speakers while streaming". Gating it on no_active_sessions
+    // (as before) meant toggling that option and reconnecting into a resumed
+    // session left the old routing in place, so host audio kept playing on
+    // the local speakers.
     const bool no_active_sessions {rtsp_stream::session_count() == 0};
-    if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
+    if (args.find("localAudioPlayMode"s) != std::end(args)) {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
     auto launch_session = make_launch_session(host_audio, false, args, named_cert_p);

@@ -467,6 +467,51 @@ namespace platf {
         return true;
       }
 
+      // Move every currently-playing stream onto `sink`. set_sink only
+      // changes the *default* sink, which reroutes streams that start
+      // afterwards but leaves apps already playing (the streamed game,
+      // Steam) on the host's physical speakers. When host audio is muted
+      // we switch the default to a virtual sink; calling this right after
+      // silences the host by dragging those existing streams over too.
+      void move_sink_inputs_to(const std::string &sink) {
+        std::vector<std::uint32_t> inputs;
+        auto alarm = safe::make_alarm<int>();
+
+        cb_t<pa_sink_input_info *> f = [&](ctx_t::pointer, const pa_sink_input_info *info, int) {
+          if (!info) {
+            alarm->ring(0);
+            return;
+          }
+          inputs.push_back(info->index);
+        };
+
+        op_t op {pa_context_get_sink_input_info_list(ctx.get(), cb<pa_sink_input_info *>, &f)};
+        if (!op) {
+          BOOST_LOG(warning) << "Couldn't enumerate sink-inputs to move to ["sv << sink << "]"sv;
+          return;
+        }
+        alarm->wait();
+
+        std::size_t moved = 0;
+        for (auto idx : inputs) {
+          auto a = safe::make_alarm<int>();
+          op_t mv {pa_context_move_sink_input_by_name(ctx.get(), idx, sink.c_str(), success_cb, a.get())};
+          if (!mv) {
+            continue;
+          }
+          a->wait();
+          if (*a->status() == 0) {
+            ++moved;
+          } else {
+            BOOST_LOG(debug) << "Couldn't move sink-input ["sv << idx << "] to ["sv << sink << "]"sv;
+          }
+        }
+
+        if (moved) {
+          BOOST_LOG(info) << "Redirected "sv << moved << " active audio stream(s) to ["sv << sink << "]"sv;
+        }
+      }
+
       int set_sink(const std::string &sink) override {
         auto alarm = safe::make_alarm<int>();
 
@@ -523,6 +568,14 @@ namespace platf {
         }
 
         requested_sink = sink;
+
+        // Muting the host means switching the default to a virtual sink.
+        // Pull any already-playing streams across too, otherwise the game
+        // / Steam keep hitting the physical speakers (set_default_sink only
+        // affects streams that start *after* the switch).
+        if (sink.rfind("sink-sunshine-", 0) == 0) {
+          move_sink_inputs_to(sink);
+        }
 
         return 0;
       }
