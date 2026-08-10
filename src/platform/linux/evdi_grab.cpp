@@ -1343,17 +1343,50 @@ namespace platf {
         // confirms cosmic-comp is page-flipping into the EVDI and our
         // consumer is draining the flips. After that the layout swap is
         // safe.
+        // Coordination state shared between OutputRestoreGuard (which lives
+        // on capture()'s stack) and the detached split-disable thread.
+        //
+        // Heap-allocated and held by shared_ptr on BOTH sides. capture() can
+        // and does return while the split-disable train is still mid-apply:
+        // a wedged cosmic-comp makes each cosmic_randr_disable burn its full
+        // 8s timeout and each poll_output_disabled its full 10s, so the train
+        // easily outlives the session. The thread previously captured
+        // inline_rollback_done by reference into capture()'s frame and wrote
+        // it after the guard was destroyed, which segfaulted in
+        // rollback_partial. Every other cross-thread flag in this function
+        // (scale_apply_done, last_known_scale, scale_poll_in_flight) already
+        // uses this shared_ptr idiom.
+        struct SplitDisableState {
+          // Set by the split-disable thread when it re-enabled the outputs it
+          // had already disabled — either because an apply failed partway
+          // through the train, or because the session ended under it (see
+          // abort_requested). Either way the physicals are already back, so
+          // the destructor's restore thread skips its own in-process restore
+          // rather than pushing more apply churn into a degraded compositor.
+          std::atomic<bool> inline_rollback_done {false};
+          // True from just before the split-disable thread is spawned until
+          // it has finished (set by an RAII guard inside the thread so every
+          // exit path clears it). The destructor's restore thread waits on
+          // this before applying anything of its own: two cosmic-randr
+          // appliers racing on the same wlr-output-management responder is
+          // exactly the wedge this whole path exists to avoid.
+          std::atomic<bool> in_flight {false};
+          // Set by the destructor to tell an in-flight split-disable train to
+          // stop issuing further applies and roll back what it has already
+          // disabled. Checked between applies, so the train winds down within
+          // one in-progress cosmic-randr call instead of running the full
+          // remaining sequence against a compositor nobody is streaming from.
+          std::atomic<bool> abort_requested {false};
+        };
+
         struct OutputRestoreGuard {
           bool armed {false};
           bool tiling_was_disabled {false};
-          // Set by the split-disable thread when it had to roll back a
-          // partial physicals-disable (an apply timed out partway through).
-          // The thread re-enables every output it had successfully disabled
-          // before bailing out, so by the time the destructor fires the
-          // physicals are already back — skip the in-process restore to
-          // avoid pushing more apply churn into a still-degraded compositor.
-          // Cross-thread visibility via atomic.
-          std::atomic<bool> inline_rollback_done {false};
+          // Shared with the detached split-disable thread — see
+          // SplitDisableState. Never capture its members by reference into a
+          // detached thread; copy the shared_ptr instead.
+          std::shared_ptr<SplitDisableState> split {
+              std::make_shared<SplitDisableState>() };
           // Populated from the enclosing evdi_display_t at construction
           // so the destructor can snapshot per-client EVDI state when the
           // last session is ending. Both empty == no per-client snapshot.
@@ -1441,13 +1474,16 @@ namespace platf {
               }
             }
             if (!armed) return;
-            if (inline_rollback_done.load(std::memory_order_acquire)) {
-              BOOST_LOG(info) << "[evdi_grab] split-disable thread already "
-                                 "rolled back the partial disable — skipping "
-                                 "in-process restore to avoid duplicate apply "
-                                 "churn against a degraded compositor";
-              return;
-            }
+            // Ask an in-flight split-disable train to wind down before we
+            // start applying anything of our own. The restore thread below
+            // waits for it to actually finish; without that handshake the
+            // train's disables and the restore's re-enables land on
+            // cosmic-comp's wlr-output-management responder concurrently,
+            // which is the contended-applier wedge this path exists to
+            // avoid. Observed live: a train still polling for HDMI-A-2 at
+            // guard-destruction time overlapped the restore poll and left
+            // the compositor unresponsive to both list and apply.
+            split->abort_requested.store(true, std::memory_order_release);
             // In-process restore with restart fallback.
             //
             // The deadlock that froze prior in-process restore attempts
@@ -1475,7 +1511,50 @@ namespace platf {
             // proven systemctl-restart path so the user isn't stuck.
             // Either way state files persisted at disable time drive the
             // restore — same data feeds both paths.
-            std::thread([]() {
+            std::thread([split = this->split]() {
+              // Serialize against the split-disable train. abort_requested
+              // (set just above) makes it wind down at its next check point,
+              // so this is normally a no-op or a short wait. The bound is
+              // generous because one in-progress cosmic_randr_disable (8s)
+              // plus poll_output_disabled (10s) can still be running when we
+              // get here, and the rollback re-enables that follow take up to
+              // 8s each.
+              {
+                auto split_deadline = std::chrono::steady_clock::now() +
+                                      std::chrono::seconds(45);
+                bool waited = false;
+                while (split->in_flight.load(std::memory_order_acquire)) {
+                  if (std::chrono::steady_clock::now() >= split_deadline) {
+                    BOOST_LOG(warning) << "[evdi_grab] split-disable thread "
+                                          "still in flight after 45s — "
+                                          "proceeding with restore anyway";
+                    break;
+                  }
+                  // Same hand-off rule as the poll loop below: if a new
+                  // client connected while we were waiting, it owns the EVDI
+                  // now and the restore belongs to its destructor.
+                  if (stream::session::active_session_count() > 0) {
+                    BOOST_LOG(info) << "[evdi_grab] New session started while "
+                                       "waiting for the split-disable thread "
+                                       "— aborting in-process restore";
+                    return;
+                  }
+                  waited = true;
+                  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                if (waited) {
+                  BOOST_LOG(info) << "[evdi_grab] split-disable thread wound "
+                                     "down — proceeding with restore";
+                }
+              }
+              if (split->inline_rollback_done.load(std::memory_order_acquire)) {
+                BOOST_LOG(info) << "[evdi_grab] split-disable thread already "
+                                   "rolled back its disables — skipping "
+                                   "in-process restore to avoid duplicate "
+                                   "apply churn against a degraded compositor";
+                return;
+              }
+
               // Do NOT call VDISPLAY::disconnectAllEvdiMonitors() here.
               // Apollo's session-cleanup path will call removeVirtualDisplay
               // shortly after this destructor fires, and that path already
@@ -1961,7 +2040,12 @@ namespace platf {
                 // output that was never actually disabled is harmless
                 // (idempotent: enabled=#true on an enabled output).
                 restore_guard.armed = true;
-                std::thread([&inline_rb = restore_guard.inline_rollback_done,
+                // Mark in-flight BEFORE the spawn so the destructor can never
+                // observe "no train running" for a train that is about to
+                // start. Cleared by the RAII guard at the top of the thread.
+                restore_guard.split->in_flight.store(true,
+                                                     std::memory_order_release);
+                std::thread([split = restore_guard.split,
                              targets = disabled_outputs_,
                              evdi = evdi_output_name_,
                              uuid = client_uuid_,
@@ -1970,6 +2054,16 @@ namespace platf {
                              first_session = (stream::session::active_session_count() <= 1),
                              apply_done = scale_apply_done
                             ]() mutable {
+                  // Clear in_flight on every exit path — including the early
+                  // returns out of the rollback branches below — so the
+                  // destructor's restore thread never waits out its full
+                  // bound for a train that has already stopped.
+                  struct InFlightGuard {
+                    std::shared_ptr<SplitDisableState> s;
+                    ~InFlightGuard() {
+                      s->in_flight.store(false, std::memory_order_release);
+                    }
+                  } in_flight_guard {split};
                   // EVDI enable as safety net — should already be
                   // enabled from init()'s pre-check, but the call is
                   // a no-op on an already-enabled output. Use the
@@ -1988,13 +2082,14 @@ namespace platf {
                   // exactly one head transition per call. Failures are
                   // logged but rollback continues — best effort.
                   std::vector<std::string> already_disabled;
-                  auto rollback_partial = [&already_disabled, &inline_rb]
+                  auto rollback_partial = [&already_disabled, &split]
                                             (const std::string &reason) {
                     if (already_disabled.empty()) {
                       BOOST_LOG(warning) << "[evdi_grab] " << reason
                                          << " — no rollback needed (nothing "
                                             "disabled yet)";
-                      inline_rb.store(true, std::memory_order_release);
+                      split->inline_rollback_done.store(
+                          true, std::memory_order_release);
                       return;
                     }
                     BOOST_LOG(warning) << "[evdi_grab] " << reason
@@ -2016,10 +2111,23 @@ namespace platf {
                     // Tell the destructor we handled physicals restore inline
                     // — skipping its in-process restore avoids pushing more
                     // apply churn into a still-degraded compositor.
-                    inline_rb.store(true, std::memory_order_release);
+                    split->inline_rollback_done.store(
+                        true, std::memory_order_release);
                   };
 
                   for (const auto &name : targets) {
+                    // The session can end mid-train (capture() returns and
+                    // ~OutputRestoreGuard fires while we are still polling a
+                    // disable). Continuing would disable physicals nobody is
+                    // streaming to, and would race the restore thread's
+                    // applies. Roll back what we have and stop; the restore
+                    // thread is waiting on in_flight and will see
+                    // inline_rollback_done set.
+                    if (split->abort_requested.load(std::memory_order_acquire)) {
+                      rollback_partial("Session ended while the split-disable "
+                                       "train was still running");
+                      return;
+                    }
                     BOOST_LOG(info) << "[evdi_grab] Split disable: " << name;
                     auto t0 = std::chrono::steady_clock::now();
                     // Minimal cosmic-randr disable: emits exactly
@@ -2072,6 +2180,19 @@ namespace platf {
                   }
                   BOOST_LOG(info) << "[evdi_grab] Split disable sequence "
                                      "completed cleanly";
+
+                  // Session ended while the last disable was settling. The
+                  // train finished, so rollback_partial re-enabling every
+                  // output we turned off IS the restore for this session, and
+                  // it sets inline_rollback_done so the destructor's restore
+                  // thread stands down instead of issuing a second, competing
+                  // apply. Skip the scale apply below: there is no client left
+                  // to apply it for.
+                  if (split->abort_requested.load(std::memory_order_acquire)) {
+                    rollback_partial("Session ended just as the split-disable "
+                                     "train completed");
+                    return;
+                  }
 
                   // Apply remembered EVDI scale now that wlr-output-management
                   // has finished servicing the disable train. Doing this here
