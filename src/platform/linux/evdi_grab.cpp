@@ -1723,6 +1723,40 @@ namespace platf {
         // actually do anything (which would break the resume path).
         bool disable_check_done = false;
 
+        // EVDI liveness gate.
+        //
+        // The 1.5s timer above answers "is this a real session or an encoder
+        // probe". It cannot answer "can cosmic-comp actually render to this
+        // EVDI", and getting that second question wrong is catastrophic: we
+        // switch off the user's physical outputs, the compositor is left with
+        // no renderable output at all, and it wedges with the desk dark and
+        // the mouse frozen.
+        //
+        // That is not hypothetical. Reproduced 2026-08-10: systemd-logind
+        // opens the freshly hotplugged EVDI card before cosmic-comp can, so
+        // cosmic-comp never becomes DRM master on it ("Unable to become drm
+        // master, assuming unprivileged mode"), cannot configure its planes
+        // ("NoSupportedPlaneFormat" for AB30/AR30) and cannot submit rendering
+        // to it. The head still joins the layout, so every apollo-side signal
+        // looks healthy, while every single grab_pixels fails.
+        //
+        // captureFrame cannot report this. evdi_grab_pixels is void in the
+        // libevdi ABI, its failure is only printed to stderr, and captureFrame
+        // still returns 0 with the buffer left untouched. So do not trust any
+        // status code here - read the pixels. The capture buffer is zero-filled
+        // when registered (virtual_display.cpp, state->buffer.assign(.., 0))
+        // and nothing but a successful kernel grab ever writes into it, so any
+        // non-zero byte is direct proof the compositor painted this head. That
+        // holds regardless of libevdi version or its out-param conventions.
+        //
+        // Failing this check is safe by construction: we simply leave the
+        // physicals on and stream in degraded mode, which is an already
+        // supported path (same as the pre-flight probe failing).
+        bool evdi_live = false;
+        bool liveness_gave_up = false;
+        const auto liveness_deadline = std::chrono::steady_clock::now() +
+                                        std::chrono::seconds(10);
+
         // Periodic EVDI-scale snapshot. The teardown destructor's
         // read_evdi_scale isn't always reliable — Quit Session from
         // inside the stream tears the EVDI off cosmic-comp's layout
@@ -1806,8 +1840,27 @@ namespace platf {
             }).detach();
           }
 
-          // Time-only streaming-detection gate.
-          if (!disable_check_done && now >= disable_after) {
+          // Liveness half of the gate. The time gate has expired but the EVDI
+          // has not proven it receives frames yet, so hold off on touching the
+          // physicals. Give it a bounded grace period, then give up for the
+          // rest of the session rather than re-deciding every frame.
+          if (!disable_check_done && !liveness_gave_up && !evdi_live &&
+              now >= disable_after && now >= liveness_deadline) {
+            liveness_gave_up = true;
+            disable_check_done = true;
+            BOOST_LOG(warning)
+                << "[evdi_grab] EVDI produced no painted frame within 10s — "
+                   "leaving the physical outputs ON and streaming in degraded "
+                   "mode. Disabling them now would leave cosmic-comp with no "
+                   "renderable output and wedge it (frozen desktop, dark "
+                   "monitors). Most likely cosmic-comp could not become DRM "
+                   "master on the EVDI card: check the journal around EVDI "
+                   "attach for 'Unable to become drm master' and "
+                   "'Failed to submit rendering'.";
+          }
+
+          // Streaming-detection gate: elapsed time AND a proven-live EVDI.
+          if (!disable_check_done && now >= disable_after && evdi_live) {
             disable_check_done = true;
 
             // Per-client EVDI scale-apply moved to *after* the physical
@@ -2261,6 +2314,27 @@ namespace platf {
           }
 
           // rc == 0 — frame is fresh.
+
+          // EVDI liveness probe — see the evdi_live declaration for why a
+          // status code cannot be trusted here and the pixels can. Sample
+          // rather than scan: 256 evenly spaced probes across the frame catch
+          // any real desktop content (wallpaper, panel, cursor) at a fixed
+          // trivial cost, and the probe stops running entirely once liveness
+          // is established, so the steady-state capture path is unaffected.
+          if (!evdi_live && frame.data) {
+            const size_t span = static_cast<size_t>(frame.stride) * frame.height;
+            const size_t step = span > 256 ? span / 256 : 1;
+            uint8_t acc = 0;
+            for (size_t i = 0; i < span; i += step) {
+              acc |= frame.data[i];
+            }
+            if (acc != 0) {
+              evdi_live = true;
+              BOOST_LOG(info) << "[evdi_grab] EVDI confirmed live — compositor "
+                                 "painted this head (dirty_rects="
+                              << frame.dirty_rect_count << ")";
+            }
+          }
 
           if (img->width != width || img->height != height) {
             // The img_t pool may have allocated for a previous size; resize.
