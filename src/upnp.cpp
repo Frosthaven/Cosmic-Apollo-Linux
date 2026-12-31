@@ -37,18 +37,28 @@ namespace upnp {
   };
 
   static std::string_view status_string(int status) {
+    // miniupnpc API 18 inserted UPNP_PRIVATEIP_IGD (2) and moved the codes after it.
     switch (status) {
       case 0:
-        return "No IGD device found"sv;
+        return "UPnP: no IGD device found"sv;
       case 1:
-        return "Valid IGD device found"sv;
+        return "UPnP: valid IGD device found"sv;
+#if (MINIUPNPC_API_VERSION >= 18)
       case 2:
-        return "Valid IGD device found,  but it isn't connected"sv;
+        return "UPnP: valid IGD device found, but it reports a private (reserved) WAN address"sv;
       case 3:
-        return "A UPnP device has been found,  but it wasn't recognized as an IGD"sv;
+        return "UPnP: valid IGD device found, but it is not connected"sv;
+      case 4:
+        return "UPnP: a device answered, but it is not an IGD (is port mapping enabled on the router?)"sv;
+#else
+      case 2:
+        return "UPnP: valid IGD device found, but it is not connected"sv;
+      case 3:
+        return "UPnP: a device answered, but it is not an IGD (is port mapping enabled on the router?)"sv;
+#endif
     }
 
-    return "Unknown status"sv;
+    return "UPnP: unknown discovery status"sv;
   }
 
   /**
