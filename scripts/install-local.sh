@@ -67,6 +67,18 @@ if [[ "$got" != *cap_sys_admin* ]]; then
 fi
 echo "   verified: $got"
 
+# The packaged install ships these rules; the local path has to do it itself.
+# Without them /dev/uhid stays root-only and the virtual DualSense pad is
+# disabled ("Gamepad ds5 is disabled due to Permission denied").
+RULES_SRC="$REPO_ROOT/src_assets/linux/misc/60-sunshine.rules"
+RULES_DST="/etc/udev/rules.d/60-apollo.rules"
+if [[ -f "$RULES_SRC" ]] && ! cmp -s "$RULES_SRC" "$RULES_DST"; then
+  echo "==> Installing udev rules -> $RULES_DST"
+  sudo install -Dm644 "$RULES_SRC" "$RULES_DST"
+  sudo udevadm control --reload-rules
+  sudo udevadm trigger --name-match=uhid --name-match=uinput
+fi
+
 if (( no_restart )); then
   echo "==> Skipping restart (--no-restart); start it with:"
   echo "    systemctl --user start $SERVICE"
