@@ -706,9 +706,10 @@ namespace nvhttp {
       named_cert_p->allow_client_commands = true;
       named_cert_p->always_use_virtual_display = false;
 
-      auto it = map_id_sess.find(client.uniqueID);
-      map_id_sess.erase(it);
-
+      // Do not erase the pair session here. `sess` (and `client`) live inside
+      // map_id_sess, and remove_session(sess) below reads sess.client.uniqueID.
+      // Erasing first made that a use-after-free that crashed the host on a
+      // successful pairing whenever the freed ID string had been reused.
       add_authorized_client(named_cert_p);
     } else {
       tree.put("root.paired", 0);
