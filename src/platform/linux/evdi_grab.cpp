@@ -1754,8 +1754,33 @@ namespace platf {
         // supported path (same as the pre-flight probe failing).
         bool evdi_live = false;
         bool liveness_gave_up = false;
-        const auto liveness_deadline = std::chrono::steady_clock::now() +
-                                        std::chrono::seconds(10);
+        auto liveness_deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::seconds(10);
+        // cosmic-comp keeps a layout per set of connected outputs and
+        // re-applies it by itself at hotplug. If the last session with this
+        // output set ran at another resolution, the head comes up at THAT
+        // mode, every grab fails with EINVAL (buffer size mismatch) and the
+        // head never looks live. Checked once, after the settle gate.
+        bool mode_mismatch_checked = false;
+
+        // Same remembered layout can also bring the head up with the
+        // physicals already off (a previous session disabled them). Then
+        // disabled_outputs_ is empty and nothing would turn them back on.
+        // Take ownership of the known physicals so the restore guard does.
+        auto adopt_disabled_physicals = [&]() {
+          if (!disabled_outputs_.empty() || restore_guard.armed) return;
+          if (stream::session::active_session_count() > 1) return;
+          auto known = read_known_physicals();
+          if (known.empty()) return;
+          persist_disabled_outputs(known);
+          restore_guard.armed = true;
+          BOOST_LOG(warning) << "[evdi_grab] " << known.size()
+                             << " known physical output(s) were already off "
+                                "when this session started (cosmic-comp "
+                                "re-applied a remembered layout). Restore "
+                                "guard armed: they are re-enabled when the "
+                                "session ends.";
+        };
 
         // Periodic EVDI-scale snapshot. The teardown destructor's
         // read_evdi_scale isn't always reliable — Quit Session from
@@ -1840,6 +1865,35 @@ namespace platf {
             }).detach();
           }
 
+          if (!disable_check_done && !evdi_live && !mode_mismatch_checked &&
+              now >= disable_after) {
+            mode_mismatch_checked = true;
+            CompositorLayout cur {};
+            if (stream::session::active_session_count() <= 1 &&
+                find_compositor_layout(cur) && !cur.evdi_output_name.empty() &&
+                cur.evdi_current_width > 0 &&
+                (cur.evdi_current_width != requested_width_ ||
+                 cur.evdi_current_height != requested_height_)) {
+              BOOST_LOG(warning) << "[evdi_grab] EVDI head is at "
+                                 << cur.evdi_current_width << "x"
+                                 << cur.evdi_current_height
+                                 << " but the client asked for "
+                                 << requested_width_ << "x" << requested_height_
+                                 << " (remembered cosmic-comp layout). "
+                                    "Applying the requested mode.";
+              // Give the mode-set time to land before the liveness verdict.
+              liveness_deadline = now + std::chrono::seconds(25);
+              std::thread([evdi = cur.evdi_output_name, uuid = client_uuid_,
+                           w = requested_width_, h = requested_height_]() {
+                double saved = uuid.empty() ? 0.0 : nvhttp::get_client_evdi_scale(uuid, w, h);
+                if (!apply_evdi_mode(evdi, w, h, saved > 0.0 ? saved : 1.0)) {
+                  BOOST_LOG(warning) << "[evdi_grab] Could not apply EVDI mode "
+                                     << w << "x" << h << " to " << evdi;
+                }
+              }).detach();
+            }
+          }
+
           // Liveness half of the gate. The time gate has expired but the EVDI
           // has not proven it receives frames yet, so hold off on touching the
           // physicals. Give it a bounded grace period, then give up for the
@@ -1848,6 +1902,7 @@ namespace platf {
               now >= disable_after && now >= liveness_deadline) {
             liveness_gave_up = true;
             disable_check_done = true;
+            adopt_disabled_physicals();
             BOOST_LOG(warning)
                 << "[evdi_grab] EVDI produced no painted frame within 10s — "
                    "leaving the physical outputs ON and streaming in degraded "
@@ -1930,9 +1985,12 @@ namespace platf {
               // startup with the disabled-outputs state file + known-
               // physicals snapshot. No need to also try to be heroic
               // here.
-              BOOST_LOG(info) << "[evdi_grab] No physical outputs to disable "
-                              << "this session — skipping disable AND restore "
-                              << "(EVDI stays connected so resume works)";
+              adopt_disabled_physicals();
+              if (!restore_guard.armed) {
+                BOOST_LOG(info) << "[evdi_grab] No physical outputs to disable "
+                                << "this session — skipping disable AND restore "
+                                << "(EVDI stays connected so resume works)";
+              }
               static thread_local bool logged_empty {false};
               logged_empty = true;
 
@@ -2008,7 +2066,9 @@ namespace platf {
                 }
               }
 
-              // Intentionally NOT setting armed=true. The destructor is a
+              // Intentionally NOT setting armed=true here (only
+              // adopt_disabled_physicals() above does, when physicals exist
+              // but are off). The destructor is a
               // no-op when armed=false, so the EVDI stays attached and
               // resume can continue using the same virtual display.
             } else {
