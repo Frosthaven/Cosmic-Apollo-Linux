@@ -12,6 +12,9 @@
 #include "confighttp.h"
 #include "display_device.h"
 #include "entry_handler.h"
+#ifdef SUNSHINE_BUILD_WAYLAND
+  #include "platform/linux/ext_capture.h"
+#endif
 #include "globals.h"
 #include "httpcommon.h"
 #include "logging.h"
@@ -58,6 +61,15 @@ std::map<std::string_view, std::function<int(const char *name, int argc, char **
   {"help"sv, [](const char *name, int argc, char **argv) {
      return args::help(name);
    }},
+#ifdef SUNSHINE_BUILD_WAYLAND
+  // Diagnostic: `apollo --test-gpu-capture <output>` checks the zero-copy capture of one output.
+  {"test-gpu-capture"sv, [](const char *name, int argc, char **argv) {
+     if (argc < 1) {
+       return args::help(name);
+     }
+     return wl::ext_capture_selftest(argv[0]);
+   }},
+#endif
   {"version"sv, [](const char *name, int argc, char **argv) {
      return args::version();
    }},

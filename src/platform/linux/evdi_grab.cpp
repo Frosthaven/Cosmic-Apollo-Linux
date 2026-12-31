@@ -41,6 +41,14 @@
 #include "src/video.h"
 #include "virtual_display.h"
 
+// The GPU capture path needs the Wayland capture client and the CUDA encode device.
+#if defined(SUNSHINE_BUILD_WAYLAND) && defined(SUNSHINE_BUILD_CUDA)
+  #define APOLLO_EVDI_GPU_CAPTURE
+  #include "cuda.h"
+  #include "ext_capture.h"
+  #include "graphics.h"
+#endif
+
 using namespace std::literals;
 
 namespace platf {
@@ -55,6 +63,17 @@ namespace platf {
         data = nullptr;
       }
     };
+
+#ifdef APOLLO_EVDI_GPU_CAPTURE
+    /// Image of the GPU capture path: a dmabuf plus the lease of its GPU buffer.
+    struct gpu_img_t: public egl::img_descriptor_t {
+      std::shared_ptr<void> lease;
+    };
+
+    /// Set when the GPU capture path failed at run time. The CPU path is used
+    /// from then on, until Apollo starts again.
+    std::atomic<bool> gpu_capture_failed {false};
+#endif
 
     struct CompositorLayout {
       int evdi_offset_x;
@@ -1145,9 +1164,10 @@ namespace platf {
 
     class evdi_display_t: public display_t {
     public:
-      evdi_display_t(const std::string &name, const video::config_t &config):
+      evdi_display_t(const std::string &name, const video::config_t &config, mem_type_e hwdevice_type):
           display_name_(name),
           mem_type_(mem_type_e::system),
+          hwdevice_type_(hwdevice_type),
           delay_(std::chrono::nanoseconds(1'000'000'000ll / std::max(config.framerate, 1))),
           requested_width_(config.width),
           requested_height_(config.height),
@@ -1324,10 +1344,103 @@ namespace platf {
                                 "coords may be off";
         }
 
+#ifdef APOLLO_EVDI_GPU_CAPTURE
+        // Prefer the GPU path: the compositor renders each frame into a GPU
+        // buffer of ours and NVENC reads it there. The CPU path below stays
+        // as the fallback for compositors and encoders that cannot do this.
+        if (hwdevice_type_ == mem_type_e::cuda && !evdi_output_name_.empty()) {
+          if (gpu_capture_failed) {
+            BOOST_LOG(info) << "[evdi_grab] GPU capture failed earlier in this run; using the CPU capture path";
+          } else if ((gpu_capture_ = wl::ext_capture_t::create(evdi_output_name_))) {
+            mem_type_ = mem_type_e::cuda;
+            BOOST_LOG(info) << "[evdi_grab] GPU capture path active (zero-copy) for " << evdi_output_name_;
+          } else {
+            BOOST_LOG(info) << "[evdi_grab] GPU capture is not available; using the CPU capture path";
+          }
+        }
+#endif
+
         BOOST_LOG(info) << "[evdi_grab] Capture initialized: " << width << "x"
                         << height << " stride=" << stride_;
         return true;
       }
+
+#ifdef APOLLO_EVDI_GPU_CAPTURE
+      /**
+       * @brief One iteration of the GPU capture path.
+       * @return A value when capture() must return it; nothing to continue the loop.
+       */
+      std::optional<capture_e> capture_gpu_frame(const push_captured_image_cb_t &push_captured_image_cb,
+                                                 const pull_free_image_cb_t &pull_free_image_cb,
+                                                 bool &evdi_live) {
+        using namespace std::chrono_literals;
+        const auto now = std::chrono::steady_clock::now();
+
+        auto fall_back = [&](const char *why) {
+          gpu_capture_failed = true;
+          BOOST_LOG(warning) << "[evdi_grab] GPU capture failed (" << why
+                             << "). Falling back to the CPU capture path.";
+          return capture_e::reinit;
+        };
+
+        auto heartbeat = [&]() -> std::optional<capture_e> {
+          std::shared_ptr<img_t> none;
+          if (!push_captured_image_cb(std::move(none), false)) {
+            return capture_e::ok;
+          }
+          return std::nullopt;
+        };
+
+        // The head is not at the size this display was set up for: a mode
+        // change is in progress, or it finished and the encoder must follow.
+        if (gpu_capture_->width() != width || gpu_capture_->height() != height) {
+          gpu_capture_->dispatch(100ms);
+          if (!gpu_size_mismatch_since_) {
+            gpu_size_mismatch_since_ = now;
+          } else if (now - *gpu_size_mismatch_since_ > 5s) {
+            BOOST_LOG(info) << "[evdi_grab] EVDI head is " << gpu_capture_->width() << "x" << gpu_capture_->height()
+                            << " but capture was set up for " << width << "x" << height << "; reinitializing";
+            return capture_e::reinit;
+          }
+          return heartbeat();
+        }
+        gpu_size_mismatch_since_.reset();
+
+        std::shared_ptr<img_t> img_out;
+        if (!pull_free_image_cb(img_out)) {
+          return capture_e::ok;  // shutdown
+        }
+        auto *img = static_cast<gpu_img_t *>(img_out.get());
+        img->reset();
+
+        switch (gpu_capture_->capture(1000ms, img->sd, img->lease)) {
+          case wl::ext_capture_t::status_e::ok:
+            break;
+          case wl::ext_capture_t::status_e::timeout:
+            if (!gpu_last_frame_) {
+              gpu_last_frame_ = now;
+            } else if (now - *gpu_last_frame_ > 15s) {
+              return fall_back("no frame from the compositor for 15 s");
+            }
+            return heartbeat();
+          case wl::ext_capture_t::status_e::error:
+            return fall_back("capture session error");
+        }
+
+        gpu_last_frame_ = now;
+        if (!evdi_live) {
+          evdi_live = true;
+          BOOST_LOG(info) << "[evdi_grab] EVDI confirmed live — the compositor delivered a GPU frame";
+        }
+
+        img->sequence = ++gpu_sequence_;
+        img->frame_timestamp = std::chrono::steady_clock::now();
+        if (!push_captured_image_cb(std::move(img_out), true)) {
+          return capture_e::ok;
+        }
+        return std::nullopt;
+      }
+#endif
 
       capture_e capture(const push_captured_image_cb_t &push_captured_image_cb,
                         const pull_free_image_cb_t &pull_free_image_cb,
@@ -2346,6 +2459,15 @@ namespace platf {
             }
           }
 
+#ifdef APOLLO_EVDI_GPU_CAPTURE
+          if (gpu_capture_) {
+            if (auto result = capture_gpu_frame(push_captured_image_cb, pull_free_image_cb, evdi_live)) {
+              return *result;
+            }
+            continue;
+          }
+#endif
+
           VDISPLAY::CapturedFrame frame {};
           int rc = VDISPLAY::captureFrame(display_name_, &frame, 1000);
 
@@ -2438,6 +2560,18 @@ namespace platf {
       }
 
       std::shared_ptr<img_t> alloc_img() override {
+#ifdef APOLLO_EVDI_GPU_CAPTURE
+        if (gpu_capture_) {
+          auto img = std::make_shared<gpu_img_t>();
+          img->width = width;
+          img->height = height;
+          img->sequence = 0;
+          img->serial = std::numeric_limits<decltype(img->serial)>::max();
+          img->data = nullptr;
+          std::fill_n(img->sd.fds, 4, -1);  // no file descriptors yet
+          return img;
+        }
+#endif
         auto img = std::make_shared<evdi_img_t>();
         img->width = width;
         img->height = height;
@@ -2448,6 +2582,12 @@ namespace platf {
       }
 
       std::unique_ptr<avcodec_encode_device_t> make_avcodec_encode_device(pix_fmt_e /*pix_fmt*/) override {
+#ifdef APOLLO_EVDI_GPU_CAPTURE
+        if (gpu_capture_) {
+          // Frames arrive as dmabufs; this device imports them on the GPU.
+          return cuda::make_avcodec_gl_encode_device(width, height, 0, 0);
+        }
+#endif
         // EVDI gives us BGRA in system memory. The encoder pipeline will
         // upload to the GPU via avcodec (e.g. via NVENC's GPU->RAM->GPU
         // path) so we just hand back a vanilla CPU encode device.
@@ -2458,6 +2598,12 @@ namespace platf {
         if (!img) {
           return -1;
         }
+#ifdef APOLLO_EVDI_GPU_CAPTURE
+        if (gpu_capture_) {
+          // An image with sequence 0 is a dummy for the GPU encode device.
+          return 0;
+        }
+#endif
         if (img->width != width || img->height != height) {
           delete[] img->data;
           img->width = width;
@@ -2484,6 +2630,13 @@ namespace platf {
     private:
       std::string display_name_;
       mem_type_e mem_type_;
+      mem_type_e hwdevice_type_;  ///< what the encoder wants: decides if the GPU capture path is tried
+#ifdef APOLLO_EVDI_GPU_CAPTURE
+      std::unique_ptr<wl::ext_capture_t> gpu_capture_;  ///< set when the GPU capture path is active
+      std::uint64_t gpu_sequence_ {0};
+      std::optional<std::chrono::steady_clock::time_point> gpu_last_frame_;
+      std::optional<std::chrono::steady_clock::time_point> gpu_size_mismatch_since_;
+#endif
       std::chrono::nanoseconds delay_;
       int stride_ {0};
       int requested_width_ {0};
@@ -2498,7 +2651,7 @@ namespace platf {
   std::shared_ptr<display_t> evdi_display(mem_type_e hwdevice_type,
                                             const std::string &display_name,
                                             const video::config_t &config) {
-    auto disp = std::make_shared<evdi_display_t>(display_name, config);
+    auto disp = std::make_shared<evdi_display_t>(display_name, config, hwdevice_type);
     if (!disp->init()) {
       return nullptr;
     }
