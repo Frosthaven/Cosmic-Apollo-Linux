@@ -3,7 +3,9 @@
  * @brief Definitions for audio capture and encoding.
  */
 // standard includes
+#include <mutex>
 #include <thread>
+#include <utility>
 
 // lib includes
 #include <opus/opus_multistream.h>
@@ -14,6 +16,7 @@
 #include "globals.h"
 #include "logging.h"
 #include "platform/common.h"
+#include "process.h"
 #include "thread_safe.h"
 #include "utility.h"
 
@@ -24,6 +27,7 @@ namespace audio {
 
   static int start_audio_control(audio_ctx_t &ctx);
   static void stop_audio_control(audio_ctx_t &);
+  static std::string take_paused_sink();
   static void apply_surround_params(opus_stream_config_t &stream, const stream_params_t &params);
 
   int map_stream(int channels, bool quality);
@@ -304,8 +308,52 @@ namespace audio {
 
     ctx.sink = std::move(*sink);
 
+    // A paused session left the default on the virtual sink. The real
+    // host sink is the one that was held back, not the current default.
+    // Put it back first, so that the new session starts from the same
+    // state as a fresh one (it selects the virtual sink again if needed).
+    if (auto held = take_paused_sink(); !held.empty()) {
+      ctx.control->set_sink(held);
+      ctx.sink.host = std::move(held);
+    }
+
     fg.disable();
     return 0;
+  }
+
+  // Host sink that is held back while an app is paused (no client, app
+  // still running). Empty when no restore is pending.
+  static std::mutex paused_sink_mutex;
+  static std::string paused_sink;
+
+  std::string take_paused_sink() {
+    std::lock_guard lg {paused_sink_mutex};
+    return std::exchange(paused_sink, {});
+  }
+
+  // Restore the held-back host sink when the paused app ends (Quit, app
+  // exit) or Apollo shuts down. A resumed session takes the sink first,
+  // and then this does nothing.
+  static void watch_paused_sink() {
+    auto shutdown_event = mail::man->event<bool>(mail::shutdown);
+    while (!shutdown_event->view(1s) && proc::proc.running() > 0) {
+      std::lock_guard lg {paused_sink_mutex};
+      if (paused_sink.empty()) {
+        return;
+      }
+    }
+
+    auto sink = take_paused_sink();
+    if (sink.empty()) {
+      return;
+    }
+
+    BOOST_LOG(info) << "Paused app ended. Restoring the host audio sink."sv;
+    if (auto control = platf::audio_control()) {
+      control->set_sink(sink);
+    } else {
+      BOOST_LOG(error) << "Couldn't restore the host audio sink ["sv << sink << "]: no audio control"sv;
+    }
   }
 
   void stop_audio_control(audio_ctx_t &ctx) {
@@ -316,10 +364,25 @@ namespace audio {
 
     // Change back to the host sink, unless there was none
     const std::string &sink = ctx.sink.host.empty() ? config::audio.sink : ctx.sink.host;
-    if (!sink.empty()) {
-      // Best effort, it's allowed to fail
-      ctx.control->set_sink(sink);
+    if (sink.empty()) {
+      return;
     }
+
+    // The last client left but the app still runs: the session is paused.
+    // Keep the virtual sink as default, or the paused app plays on the
+    // host speakers while nobody is at the PC.
+    if (proc::proc.running() > 0) {
+      BOOST_LOG(info) << "Session paused. Host audio stays on the virtual sink until the app ends."sv;
+      {
+        std::lock_guard lg {paused_sink_mutex};
+        paused_sink = sink;
+      }
+      std::thread(watch_paused_sink).detach();
+      return;
+    }
+
+    // Best effort, it's allowed to fail
+    ctx.control->set_sink(sink);
   }
 
   void apply_surround_params(opus_stream_config_t &stream, const stream_params_t &params) {
