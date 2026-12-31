@@ -154,10 +154,17 @@ namespace wl {
           return false;
         }
 
+        // A head that was attached a moment ago can still be on its way to us.
         wl_output *target = nullptr;
-        for (auto &out : outputs) {
-          if (out.name == output_name) {
-            target = out.output;
+        for (int attempt = 0; attempt < 15 && !target; ++attempt) {
+          if (attempt > 0) {
+            display.dispatch(100ms);
+            display.roundtrip();
+          }
+          for (auto &out : outputs) {
+            if (out.name == output_name) {
+              target = out.output;
+            }
           }
         }
         if (!target) {

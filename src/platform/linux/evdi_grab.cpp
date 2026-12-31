@@ -1391,6 +1391,16 @@ namespace platf {
           return std::nullopt;
         };
 
+        // Keep draining the EVDI device. The kernel driver completes a page
+        // flip only when a client takes the update. Without this the
+        // compositor waits for a vblank that never comes and renders nothing,
+        // also not for the capture. In capture-only mode the compositor does
+        // not flip, so this is a poll with no copy.
+        {
+          VDISPLAY::CapturedFrame drained {};
+          VDISPLAY::captureFrame(display_name_, &drained, 0);
+        }
+
         // The head is not at the size this display was set up for: a mode
         // change is in progress, or it finished and the encoder must follow.
         if (gpu_capture_->width() != width || gpu_capture_->height() != height) {
@@ -1413,7 +1423,8 @@ namespace platf {
         auto *img = static_cast<gpu_img_t *>(img_out.get());
         img->reset();
 
-        switch (gpu_capture_->capture(1000ms, img->sd, img->lease)) {
+        // Short waits until the first frame, so that the drain above runs often.
+        switch (gpu_capture_->capture(evdi_live ? 1000ms : 100ms, img->sd, img->lease)) {
           case wl::ext_capture_t::status_e::ok:
             break;
           case wl::ext_capture_t::status_e::timeout:
