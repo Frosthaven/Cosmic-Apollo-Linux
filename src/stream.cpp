@@ -1870,11 +1870,21 @@ namespace stream {
     auto current_time = start_time;
 
     while (current_time - start_time < config::stream.ping_timeout) {
-      auto delta_time = current_time - start_time;
+      // A session can be stopped before the client sends its first ping. Do not
+      // sit out the rest of ping_timeout then: session::join() waits for this
+      // thread under a 10 second hang watchdog, and the default ping_timeout is
+      // also 10 seconds, so the full wait made the watchdog kill the process.
+      if (session->shutdown_event->peek()) {
+        BOOST_LOG(info) << "Session stopped before the first ping arrived"sv;
+        return -1;
+      }
 
-      auto msg_opt = messages->pop(config::stream.ping_timeout - delta_time);
+      auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(config::stream.ping_timeout - (current_time - start_time));
+      auto msg_opt = messages->pop(std::min(remaining, std::chrono::milliseconds(100)));
       if (!msg_opt) {
-        break;
+        // Slice elapsed without a message; re-check the deadline and the stop request
+        current_time = std::chrono::steady_clock::now();
+        continue;
       }
 
       TUPLE_2D_REF(recv_peer, msg, *msg_opt);
@@ -2101,6 +2111,12 @@ namespace stream {
       session.control.expected_peer_address = addr_string;
       BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
 
+      // Arm the ping deadline before the control thread can see this session.
+      // It was set after the insert below, so a control loop pass that landed in
+      // between compared against a zero deadline and stopped the new session at
+      // once with a bogus "Ping Timeout".
+      session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
+
       // Insert this session into the session list
       {
         auto lg = session.broadcast_ref->control_server._sessions.lock();
@@ -2113,8 +2129,6 @@ namespace stream {
 
       session.audio.peer.address(addr);
       session.audio.peer.port(0);
-
-      session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
 
       session.audioThread = std::thread {audioThread, &session};
       session.videoThread = std::thread {videoThread, &session};

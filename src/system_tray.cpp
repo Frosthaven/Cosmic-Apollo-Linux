@@ -75,9 +75,9 @@ namespace system_tray {
   // tray thread only owns the GLib main context while it is inside tray_loop().
   // A tray_update() from another thread that lands between two loop iterations is
   // run inline on the calling thread by g_main_context_invoke(), so two threads
-  // end up inside GTK/D-Bus at once. That deadlocked session teardown
-  // (proc_t::pause -> update_tray_pausing) until the hang watchdog killed the
-  // process. Every update is therefore queued here and executed by the tray thread.
+  // can be inside GTK/D-Bus at once (session teardown calls update_tray_pausing
+  // from the RTSP thread). Every update is therefore queued here and executed by
+  // the tray thread.
   static std::thread::id tray_thread_id;
   static std::mutex tray_task_mutex;
   static std::deque<std::function<void()>> tray_tasks;
