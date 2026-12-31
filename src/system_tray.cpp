@@ -38,7 +38,10 @@
   #include <atomic>
   #include <chrono>
   #include <csignal>
+  #include <deque>
   #include <format>
+  #include <functional>
+  #include <mutex>
   #include <string>
   #include <thread>
 
@@ -67,6 +70,42 @@ namespace system_tray {
   static std::thread tray_thread;
   static std::atomic tray_thread_running = false;
   static std::atomic tray_thread_should_exit = false;
+
+  // The tray backend (GTK + libappindicator on Linux) is not thread-safe, and the
+  // tray thread only owns the GLib main context while it is inside tray_loop().
+  // A tray_update() from another thread that lands between two loop iterations is
+  // run inline on the calling thread by g_main_context_invoke(), so two threads
+  // end up inside GTK/D-Bus at once. That deadlocked session teardown
+  // (proc_t::pause -> update_tray_pausing) until the hang watchdog killed the
+  // process. Every update is therefore queued here and executed by the tray thread.
+  static std::thread::id tray_thread_id;
+  static std::mutex tray_task_mutex;
+  static std::deque<std::function<void()>> tray_tasks;
+
+  /**
+   * @brief Hand a tray update to the tray thread.
+   * @return true if queued; false if the caller must run it itself (already on
+   * the tray thread, or no tray thread is running).
+   */
+  static bool run_on_tray_thread(std::function<void()> task) {
+    if (!tray_thread_running || std::this_thread::get_id() == tray_thread_id) {
+      return false;
+    }
+    std::lock_guard lg {tray_task_mutex};
+    tray_tasks.push_back(std::move(task));
+    return true;
+  }
+
+  static void drain_tray_tasks() {
+    std::deque<std::function<void()>> tasks;
+    {
+      std::lock_guard lg {tray_task_mutex};
+      tasks.swap(tray_tasks);
+    }
+    for (auto &task : tasks) {
+      task();
+    }
+  }
 
   void tray_open_ui_cb([[maybe_unused]] struct tray_menu *item) {
     BOOST_LOG(info) << "Opening UI from system tray"sv;
@@ -240,6 +279,11 @@ namespace system_tray {
     if (!tray_initialized) {
       return;
     }
+    if (run_on_tray_thread([=]() {
+          update_tray_playing(app_name);
+        })) {
+      return;
+    }
 
     tray.notification_title = nullptr;
     tray.notification_text = nullptr;
@@ -269,6 +313,11 @@ namespace system_tray {
     if (!tray_initialized) {
       return;
     }
+    if (run_on_tray_thread([=]() {
+          update_tray_pausing(app_name);
+        })) {
+      return;
+    }
 
     tray.notification_title = nullptr;
     tray.notification_text = nullptr;
@@ -291,6 +340,11 @@ namespace system_tray {
 
   void update_tray_stopped(std::string app_name) {
     if (!tray_initialized) {
+      return;
+    }
+    if (run_on_tray_thread([=]() {
+          update_tray_stopped(app_name);
+        })) {
       return;
     }
 
@@ -317,6 +371,11 @@ namespace system_tray {
   void
   update_tray_launch_error(std::string app_name, int exit_code) {
     if (!tray_initialized) {
+      return;
+    }
+    if (run_on_tray_thread([=]() {
+          update_tray_launch_error(app_name, exit_code);
+        })) {
       return;
     }
 
@@ -347,6 +406,11 @@ namespace system_tray {
     if (!tray_initialized) {
       return;
     }
+    if (run_on_tray_thread([=]() {
+          update_tray_require_pin();
+        })) {
+      return;
+    }
 
     tray.notification_title = nullptr;
     tray.notification_text = nullptr;
@@ -370,6 +434,11 @@ namespace system_tray {
     if (!tray_initialized) {
       return;
     }
+    if (run_on_tray_thread([=]() {
+          update_tray_paired(device_name);
+        })) {
+      return;
+    }
 
     tray.notification_title = NULL;
     tray.notification_text = NULL;
@@ -391,6 +460,11 @@ namespace system_tray {
   void
   update_tray_client_connected(std::string client_name) {
     if (!tray_initialized) {
+      return;
+    }
+    if (run_on_tray_thread([=]() {
+          update_tray_client_connected(client_name);
+        })) {
       return;
     }
 
@@ -423,10 +497,14 @@ namespace system_tray {
       return;
     }
 
+    tray_thread_id = std::this_thread::get_id();
     tray_thread_running = true;
 
     // Main tray event loop
     while (!tray_thread_should_exit) {
+      // Apply updates requested by other threads (see run_on_tray_thread)
+      drain_tray_tasks();
+
       if (process_tray_events() != 0) {
         BOOST_LOG(warning) << "Tray event processing failed in thread"sv;
         break;
@@ -436,9 +514,15 @@ namespace system_tray {
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
+    // Stop accepting queued updates, then drop the ones that never ran
+    tray_thread_running = false;
+    {
+      std::lock_guard lg {tray_task_mutex};
+      tray_tasks.clear();
+    }
+
     // Clean up the tray
     end_tray();
-    tray_thread_running = false;
     BOOST_LOG(info) << "System tray thread ended"sv;
   }
 
