@@ -386,6 +386,28 @@ namespace platf::publish {
         create_services(c);
         break;
       case avahi::CLIENT_FAILURE:
+        if (avahi::client_errno(c) == avahi::ERR_DISCONNECTED) {
+          // The avahi daemon went away (restart, package update). Quitting the
+          // poll loop here left the host unadvertised until Apollo itself was
+          // restarted. Replace the client instead: CLIENT_NO_FAIL makes the new
+          // one wait in CLIENT_CONNECTING until the daemon is back, and
+          // CLIENT_S_RUNNING then publishes the service again.
+          BOOST_LOG(warning) << "Avahi daemon disconnected, waiting for it to return"sv;
+
+          // The entry group belongs to the old client and is freed with it
+          group = nullptr;
+
+          int avhi_error;
+          client.reset(
+            avahi::client_new(avahi::simple_poll_get(poll.get()), avahi::CLIENT_NO_FAIL, client_callback, nullptr, &avhi_error)
+          );
+          if (!client) {
+            BOOST_LOG(error) << "Failed to recreate avahi client: "sv << avahi::strerror(avhi_error);
+            avahi::simple_poll_quit(poll.get());
+          }
+          break;
+        }
+
         BOOST_LOG(error) << "Client failure: "sv << avahi::strerror(avahi::client_errno(c));
         avahi::simple_poll_quit(poll.get());
         break;
@@ -435,7 +457,7 @@ namespace platf::publish {
     name.reset(avahi::strdup(instance_name.c_str()));
 
     client.reset(
-      avahi::client_new(avahi::simple_poll_get(poll.get()), avahi::ClientFlags(0), client_callback, nullptr, &avhi_error)
+      avahi::client_new(avahi::simple_poll_get(poll.get()), avahi::CLIENT_NO_FAIL, client_callback, nullptr, &avhi_error)
     );
 
     if (!client) {
