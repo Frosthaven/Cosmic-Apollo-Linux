@@ -15,6 +15,7 @@
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/xml_parser.hpp>
 #include <curl/curl.h>
+#include <nlohmann/json.hpp>
 #include <Simple-Web-Server/server_http.hpp>
 #include <Simple-Web-Server/server_https.hpp>
 
@@ -68,11 +69,22 @@ namespace http {
   }
 
   int save_user_creds(const std::string &file, const std::string &username, const std::string &password, bool run_our_mouth) {
-    pt::ptree outputTree;
+    // The state file is shared with nvhttp, which stores typed values (booleans,
+    // numbers, nested objects) and reads them back with nlohmann::json. Do not
+    // round-trip it through boost::property_tree: ptree keeps every value as a
+    // string, and the next start then aborts on "type must be boolean, but is string".
+    nlohmann::json outputTree = nlohmann::json::object();
 
     if (fs::exists(file)) {
       try {
-        pt::read_json(file, outputTree);
+        auto content = file_handler::read_file(file.c_str());
+        if (!content.empty()) {
+          outputTree = nlohmann::json::parse(content);
+        }
+        if (!outputTree.is_object()) {
+          BOOST_LOG(error) << "Couldn't read user credentials: state file is not a JSON object"sv;
+          return -1;
+        }
       } catch (std::exception &e) {
         BOOST_LOG(error) << "Couldn't read user credentials: "sv << e.what();
         return -1;
@@ -80,13 +92,12 @@ namespace http {
     }
 
     auto salt = crypto::rand_alphabet(16);
-    outputTree.put("username", username);
-    outputTree.put("salt", salt);
-    outputTree.put("password", util::hex(crypto::hash(password + salt)).to_string());
-    try {
-      pt::write_json(file, outputTree);
-    } catch (std::exception &e) {
-      BOOST_LOG(error) << "error writing to the credentials file, perhaps try this again as an administrator? Details: "sv << e.what();
+    outputTree["username"] = username;
+    outputTree["salt"] = salt;
+    outputTree["password"] = util::hex(crypto::hash(password + salt)).to_string();
+
+    if (file_handler::write_file(file.c_str(), outputTree.dump(4))) {
+      BOOST_LOG(error) << "error writing to the credentials file, perhaps try this again as an administrator?"sv;
       return -1;
     }
 
