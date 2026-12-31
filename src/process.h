@@ -138,6 +138,11 @@ namespace proc {
     boost::process::v1::environment get_env();
     void resume();
     void pause();
+    /**
+     * @brief Attach a new virtual display for a session that was paused with its display detached.
+     * @return `true` if a display was attached (the caller must probe encoders again).
+     */
+    bool resume_virtual_display(const std::shared_ptr<rtsp_stream::launch_session_t> &launch_session);
     void terminate(bool immediate = false, bool needs_refresh = true);
 
   private:
@@ -147,6 +152,10 @@ namespace proc {
     boost::process::v1::environment _env;
 
     std::shared_ptr<rtsp_stream::launch_session_t> _launch_session;
+    bool _vdisplay_suspended = false;
+
+    void attach_virtual_display(const std::shared_ptr<rtsp_stream::launch_session_t> &launch_session);
+    void suspend_virtual_display();
     std::shared_ptr<config::input_t> _saved_input_config;
 
     std::vector<ctx_t> _apps;

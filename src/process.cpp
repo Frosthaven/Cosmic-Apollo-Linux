@@ -266,110 +266,7 @@ namespace proc {
 #endif
         }
 
-        std::string device_name;
-        std::string device_uuid_str;
-        uuid_util::uuid_t device_uuid;
-
-        if (_app.use_app_identity) {
-          device_name = _app.name;
-          if (_app.per_client_app_identity) {
-            device_uuid = uuid_util::uuid_t::parse(launch_session->unique_id);
-            auto app_uuid = uuid_util::uuid_t::parse(_app.uuid);
-
-            // Use XOR to mix the two UUIDs
-            device_uuid.b64[0] ^= app_uuid.b64[0];
-            device_uuid.b64[1] ^= app_uuid.b64[1];
-
-            device_uuid_str = device_uuid.string();
-          } else {
-            device_uuid_str = _app.uuid;
-            device_uuid = uuid_util::uuid_t::parse(_app.uuid);
-          }
-        } else {
-          device_name = launch_session->device_name;
-          device_uuid_str = launch_session->unique_id;
-          device_uuid = uuid_util::uuid_t::parse(launch_session->unique_id);
-        }
-
-#ifdef _WIN32
-        memcpy(&launch_session->display_guid, &device_uuid, sizeof(GUID));
-#else
-        launch_session->display_guid = device_uuid;
-#endif
-
-        int target_fps = launch_session->fps ? launch_session->fps : 60000;
-
-        if (target_fps < 1000) {
-          target_fps *= 1000;
-        }
-
-        if (config::video.double_refreshrate) {
-          target_fps *= 2;
-        }
-
-#ifdef _WIN32
-        std::wstring vdisplayName = VDISPLAY::createVirtualDisplay(
-          device_uuid_str.c_str(),
-          device_name.c_str(),
-          render_width,
-          render_height,
-          target_fps,
-          launch_session->display_guid
-        );
-#else
-        std::string vdisplayName = VDISPLAY::createVirtualDisplay(
-          device_uuid_str.c_str(),
-          device_name.c_str(),
-          render_width,
-          render_height,
-          target_fps,
-          launch_session->display_guid
-        );
-#endif
-
-        // No matter we get the display name or not, the virtual display might still be created.
-        // We need to track it properly to remove the display when the session terminates.
-        launch_session->virtual_display = true;
-
-        if (!vdisplayName.empty()) {
-          BOOST_LOG(info) << "Virtual Display created at " << vdisplayName;
-
-          // Don't change display settings when no params are given
-          if (launch_session->width && launch_session->height && launch_session->fps) {
-            // Apply display settings
-#ifdef _WIN32
-            VDISPLAY::changeDisplaySettings(vdisplayName.c_str(), render_width, render_height, target_fps);
-#else
-            VDISPLAY::changeDisplaySettings(vdisplayName.c_str(), render_width, render_height, target_fps);
-#endif
-          }
-
-          // Check the ISOLATED DISPLAY configuration setting and rearrange the displays
-          if (config::video.isolated_virtual_display_option == true) {
-            // Apply the isolated display settings
-#ifdef _WIN32
-            VDISPLAY::changeDisplaySettings2(vdisplayName.c_str(), render_width, render_height, target_fps, true);
-#else
-            VDISPLAY::changeDisplaySettings2(vdisplayName.c_str(), render_width, render_height, target_fps, true);
-#endif
-          }
-
-          // Set virtual_display to true when everything went fine
-          this->virtual_display = true;
-#ifdef _WIN32
-          this->display_name = platf::to_utf8(vdisplayName);
-#else
-          this->display_name = vdisplayName;
-#endif
-
-          // When using virtual display, we don't care which display user configured to use.
-          // So we always set output_name to the newly created virtual display as a workaround for
-          // empty name when probing graphics cards.
-
-          config::video.output_name = display_device::map_display_name(this->display_name);
-        } else {
-          BOOST_LOG(warning) << "Virtual Display creation failed, or cannot get created display name in time!";
-        }
+        attach_virtual_display(launch_session);
       } else {
         // Driver isn't working so we don't need to track virtual display.
         launch_session->virtual_display = false;
@@ -637,6 +534,149 @@ namespace proc {
     return 0;
   }
 
+  void proc_t::attach_virtual_display(const std::shared_ptr<rtsp_stream::launch_session_t> &launch_session) {
+    // launch_session->width/height hold the final render size at this point.
+    uint32_t width = launch_session->width ? launch_session->width : 1920;
+    uint32_t height = launch_session->height ? launch_session->height : 1080;
+
+    std::string device_name;
+    std::string device_uuid_str;
+    uuid_util::uuid_t device_uuid;
+
+    if (_app.use_app_identity) {
+      device_name = _app.name;
+      if (_app.per_client_app_identity) {
+        device_uuid = uuid_util::uuid_t::parse(launch_session->unique_id);
+        auto app_uuid = uuid_util::uuid_t::parse(_app.uuid);
+
+        // Use XOR to mix the two UUIDs
+        device_uuid.b64[0] ^= app_uuid.b64[0];
+        device_uuid.b64[1] ^= app_uuid.b64[1];
+
+        device_uuid_str = device_uuid.string();
+      } else {
+        device_uuid_str = _app.uuid;
+        device_uuid = uuid_util::uuid_t::parse(_app.uuid);
+      }
+    } else {
+      device_name = launch_session->device_name;
+      device_uuid_str = launch_session->unique_id;
+      device_uuid = uuid_util::uuid_t::parse(launch_session->unique_id);
+    }
+
+#ifdef _WIN32
+    memcpy(&launch_session->display_guid, &device_uuid, sizeof(GUID));
+#else
+    launch_session->display_guid = device_uuid;
+#endif
+
+    int target_fps = launch_session->fps ? launch_session->fps : 60000;
+
+    if (target_fps < 1000) {
+      target_fps *= 1000;
+    }
+
+    if (config::video.double_refreshrate) {
+      target_fps *= 2;
+    }
+
+#ifdef _WIN32
+    std::wstring vdisplayName = VDISPLAY::createVirtualDisplay(
+      device_uuid_str.c_str(),
+      device_name.c_str(),
+      width,
+      height,
+      target_fps,
+      launch_session->display_guid
+    );
+#else
+    std::string vdisplayName = VDISPLAY::createVirtualDisplay(
+      device_uuid_str.c_str(),
+      device_name.c_str(),
+      width,
+      height,
+      target_fps,
+      launch_session->display_guid
+    );
+#endif
+
+    // No matter we get the display name or not, the virtual display might still be created.
+    // We need to track it properly to remove the display when the session terminates.
+    launch_session->virtual_display = true;
+
+    if (!vdisplayName.empty()) {
+      BOOST_LOG(info) << "Virtual Display created at " << vdisplayName;
+
+      // Don't change display settings when no params are given
+      if (launch_session->width && launch_session->height && launch_session->fps) {
+        // Apply display settings
+#ifdef _WIN32
+        VDISPLAY::changeDisplaySettings(vdisplayName.c_str(), width, height, target_fps);
+#else
+        VDISPLAY::changeDisplaySettings(vdisplayName.c_str(), width, height, target_fps);
+#endif
+      }
+
+      // Check the ISOLATED DISPLAY configuration setting and rearrange the displays
+      if (config::video.isolated_virtual_display_option == true) {
+        // Apply the isolated display settings
+#ifdef _WIN32
+        VDISPLAY::changeDisplaySettings2(vdisplayName.c_str(), width, height, target_fps, true);
+#else
+        VDISPLAY::changeDisplaySettings2(vdisplayName.c_str(), width, height, target_fps, true);
+#endif
+      }
+
+      // Set virtual_display to true when everything went fine
+      this->virtual_display = true;
+#ifdef _WIN32
+      this->display_name = platf::to_utf8(vdisplayName);
+#else
+      this->display_name = vdisplayName;
+#endif
+
+      // When using virtual display, we don't care which display user configured to use.
+      // So we always set output_name to the newly created virtual display as a workaround for
+      // empty name when probing graphics cards.
+
+      config::video.output_name = display_device::map_display_name(this->display_name);
+    } else {
+      BOOST_LOG(warning) << "Virtual Display creation failed, or cannot get created display name in time!";
+    }
+  }
+
+  void proc_t::suspend_virtual_display() {
+#ifndef _WIN32
+    if (_vdisplay_suspended || !virtual_display || !_launch_session || !_launch_session->virtual_display) {
+      return;
+    }
+
+    // Detach the head while paused: the compositor moves the windows to the
+    // physical outputs and the capture backend can give those outputs back.
+    // The app keeps running; resume_virtual_display() attaches a new head.
+    if (VDISPLAY::removeVirtualDisplay(_launch_session->display_guid)) {
+      _vdisplay_suspended = true;
+      BOOST_LOG(info) << "Virtual Display detached for the paused session";
+    } else {
+      BOOST_LOG(warning) << "Virtual Display detach failed for the paused session";
+    }
+#endif
+  }
+
+  bool proc_t::resume_virtual_display(const std::shared_ptr<rtsp_stream::launch_session_t> &launch_session) {
+    if (!_vdisplay_suspended) {
+      return false;
+    }
+
+    attach_virtual_display(launch_session);
+    _vdisplay_suspended = false;
+    if (_launch_session) {
+      // terminate() removes the display through the stored launch session.
+      _launch_session->display_guid = launch_session->display_guid;
+    }
+    return true;
+  }
+
   void proc_t::resume() {
     BOOST_LOG(info) << "Session resuming for app [" << _app_name << "].";
 
@@ -694,6 +734,8 @@ namespace proc {
     }
 
     BOOST_LOG(info) << "Session pausing for app [" << _app_name << "].";
+
+    suspend_virtual_display();
 
     if (!_app.state_cmds.empty()) {
       auto exec_thread = std::thread([cmd_list = _app.state_cmds, app_working_dir = _app.working_dir, _env = _env]() mutable {
@@ -796,7 +838,9 @@ namespace proc {
     }
 
     bool used_virtual_display = vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK && _launch_session && _launch_session->virtual_display;
-    if (used_virtual_display) {
+    if (used_virtual_display && _vdisplay_suspended) {
+      // Already detached by pause().
+    } else if (used_virtual_display) {
       if (VDISPLAY::removeVirtualDisplay(_launch_session->display_guid)) {
         BOOST_LOG(info) << "Virtual Display removed successfully";
       } else if (this->virtual_display) {
@@ -837,6 +881,7 @@ namespace proc {
     mode_changed_display.clear();
     _launch_session.reset();
     virtual_display = false;
+    _vdisplay_suspended = false;
     allow_client_commands = false;
 
     if (_saved_input_config) {
