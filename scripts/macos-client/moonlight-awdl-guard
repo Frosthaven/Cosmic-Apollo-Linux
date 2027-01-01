@@ -1,0 +1,20 @@
+#!/bin/bash
+# Keeps AWDL off while Moonlight runs, and turns it on again after.
+#
+# AWDL (the radio link of AirDrop, AirPlay and Handoff) makes the Wi-Fi
+# adapter leave its channel about twice per second. Each hop stalls the
+# stream for 40 to 100 ms, which shows as a regular stutter.
+# Runs as root from the LaunchDaemon local.moonlight-awdl-guard.
+downed=0
+while true; do
+  if pgrep -xq Moonlight; then
+    if ifconfig awdl0 2>/dev/null | grep -q "status: active"; then
+      ifconfig awdl0 down
+    fi
+    downed=1
+  elif [ "$downed" = 1 ]; then
+    ifconfig awdl0 up
+    downed=0
+  fi
+  sleep 2
+done

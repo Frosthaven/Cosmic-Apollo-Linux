@@ -17,7 +17,7 @@ seamlessly with Cosmic's compositor and misc tooling.
 - **Automatic Monitor Swapping** - When connecting remotely, sound and video is
   sent through the virtual display. Primary monitor(s) are disabled. When all
   clients disconnect, the monitors are restored to what they were prior.
-- **Tiling automatically off for app streams** - COSMIC's auto-tile is great for desktop work but makes fullscreen games a challenge. When you stream an app (e.g. Steam Big Picture), the fork toggles tiling off for the session and back on at disconnect (if it was on to start with). Desktop streams (Moonlight's default Desktop tile, or any apps.json entry named "Desktop" / "Low Res Desktop") keep tiling on — you're just remoting into your normal Wayland session.
+- **Tiling automatically off for app streams** - COSMIC's auto-tile is great for desktop work but makes fullscreen games a challenge. When you stream an app (e.g. Steam Big Picture), the fork toggles tiling off for the session and back on at disconnect (if it was on to start with). If auto-tile is already off, nothing is changed, and workspaces that you tiled one by one keep their state. Desktop streams (Moonlight's default Desktop tile, or any apps.json entry named "Desktop" / "Low Res Desktop") keep tiling on — you're just remoting into your normal Wayland session.
 - **Multi-device sharing** - connect from multiple devices at the same time. First device decides the resolution; the second joins as a viewer. When everyone disconnects, things reset for the next "first."
 - **Quick reconnect** - disconnecting and reconnecting from the same device is sub-second; the virtual display stays warm.
 - **Self-healing** - if apollo crashes mid-stream, the next start automatically turns your physical monitors back on, restores audio, re-enables tiling.
@@ -355,6 +355,54 @@ Example (Cyberpunk 2077) Launch Options:
 gamescope --adaptive-sync --backend wayland --force-grab-cursor -W ${SUNSHINE_CLIENT_WIDTH:-5120} -H ${SUNSHINE_CLIENT_HEIGHT:-1440} -r ${SUNSHINE_CLIENT_FPS:-120} -f -- env __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1 env VKD3D_DISABLE_EXTENSIONS=VK_NV_low_latency2 env PROTON_DLSS_UPGRADE=1 env PROTON_ENABLE_WAYLAND=1 %command% -noDirectStorage
 ```
 
+## Smooth streaming over Wi-Fi
+
+A stutter that comes at a regular rhythm (about one or two times per second) is almost never the encoder. It is a Wi-Fi adapter that leaves its channel or goes to sleep for a moment. Check it first: ping the client from the host 20 times per second (`sudo ping -i 0.05 <client ip>`). If the latency jumps from a few ms to 40 ms or more at a fixed interval, apply the fix for the system that has the Wi-Fi adapter. A cable on both ends makes all of this unnecessary.
+
+### Linux host (or Linux client): Wi-Fi power save off
+
+With power save on, the adapter sleeps between beacons and the link shows random spikes of up to several hundred ms.
+
+```bash
+iw dev wlan0 get power_save                 # check
+sudo iw dev wlan0 set power_save off        # now, until reboot
+# permanent, for one NetworkManager connection:
+nmcli connection modify "<connection name>" 802-11-wireless.powersave 2
+```
+
+### macOS client: AWDL off while Moonlight runs
+
+AWDL is the radio link of AirDrop, AirPlay and Handoff. It makes the Mac leave its Wi-Fi channel about each 0.5 s, and each hop stalls the stream for 40 to 100 ms. Quick test: `sudo ifconfig awdl0 down` while you stream. macOS turns AWDL on again by itself, so for a lasting fix install the guard from this repo. It keeps AWDL off only while Moonlight runs:
+
+```bash
+sudo mkdir -p /usr/local/bin
+sudo install -m 755 scripts/macos-client/moonlight-awdl-guard /usr/local/bin/
+sudo install -m 644 scripts/macos-client/local.moonlight-awdl-guard.plist /Library/LaunchDaemons/
+sudo launchctl bootstrap system /Library/LaunchDaemons/local.moonlight-awdl-guard.plist
+```
+
+Check: with Moonlight open, `ifconfig awdl0 | grep status` says `inactive`. Remove:
+
+```bash
+sudo launchctl bootout system/local.moonlight-awdl-guard
+sudo rm /Library/LaunchDaemons/local.moonlight-awdl-guard.plist /usr/local/bin/moonlight-awdl-guard
+```
+
+### Windows client: no background Wi-Fi scan while you stream
+
+Windows scans for networks in the background, and each scan takes the adapter off its channel. This is a known cause of the same regular stutter (not measured in this project). Stop the scan after you are connected to the Wi-Fi, and start it again after the stream, in an administrator terminal:
+
+```bat
+netsh wlan set autoconfig enabled=no interface="Wi-Fi"
+netsh wlan set autoconfig enabled=yes interface="Wi-Fi"
+```
+
+Also set the wireless adapter to "Maximum Performance" in the advanced settings of the active power plan.
+
+### At home, use the LAN address
+
+A host that you added in Moonlight by its VPN address (Tailscale, WireGuard) sends the stream through the VPN also when both devices are on the same network. Add the host by its LAN address for use at home.
+
 ## How streaming behaves
 
 ### Single client
@@ -397,6 +445,9 @@ Make sure `headless_mode = on` is in `~/.config/sunshine/sunshine.conf` and rest
 
 **A game window is tiled / not full-screen.**
 COSMIC's tile-on-map is interfering. Cosmic-Apollo-Linux should be auto-disabling it for the duration of every stream - restart apollo and try again. If the issue persists, check `~/.config/cosmic/com.system76.CosmicComp/v1/autotile` while you're connected; it should say `false`.
+
+**The stream stutters at a regular rhythm.**
+That is a Wi-Fi adapter, on the host or on the client, not the encoder. See [Smooth streaming over Wi-Fi](#smooth-streaming-over-wi-fi).
 
 **My monitor came back at the wrong resolution.**
 The fork records your exact mode (resolution + refresh) before each stream and restores it after. If you still hit this, it usually means the recovery state file was wiped before it ran - a `systemctl --user restart apollo.service` does a clean recovery.
