@@ -389,14 +389,16 @@ namespace platf {
     // autotile=false and autotile_behavior=Global; cosmic-comp's
     // inotify picks both up and untiles every workspace immediately,
     // including the freshly-created EVDI workspace.
-    bool cosmic_tiling_disable() {
+    enum class tiling_disable_e { failed, unchanged, disabled };
+
+    tiling_disable_e cosmic_tiling_disable() {
       auto autotile_cfg = cosmic_autotile_config_path();
       auto autotile_state = cosmic_tiling_state_file();
       auto behavior_cfg = cosmic_autotile_behavior_config_path();
       auto behavior_state = cosmic_tiling_behavior_state_file();
       if (autotile_cfg.empty() || autotile_state.empty() ||
           behavior_cfg.empty() || behavior_state.empty()) {
-        return false;
+        return tiling_disable_e::failed;
       }
 
       // Snapshot, but only if no prior session left one behind. If a
@@ -419,27 +421,27 @@ namespace platf {
       if (::access(autotile_state.c_str(), F_OK) != 0 &&
           ::access(behavior_state.c_str(), F_OK) != 0 &&
           read_small_file(autotile_cfg).rfind("false", 0) == 0) {
-        return true;
+        return tiling_disable_e::unchanged;
       }
 
       if (::access(autotile_state.c_str(), F_OK) != 0) {
         std::string current_autotile = read_small_file(autotile_cfg);
         if (current_autotile.empty()) current_autotile = "true";
-        if (!write_small_file(autotile_state, current_autotile)) return false;
+        if (!write_small_file(autotile_state, current_autotile)) return tiling_disable_e::failed;
       }
 
       if (::access(behavior_state.c_str(), F_OK) != 0) {
         std::string current_behavior = read_small_file(behavior_cfg);
         if (current_behavior.empty()) current_behavior = "PerWorkspace";
-        if (!write_small_file(behavior_state, current_behavior)) return false;
+        if (!write_small_file(behavior_state, current_behavior)) return tiling_disable_e::failed;
       }
 
       // Order matters slightly: flip behavior FIRST so the live bool
       // change is what cosmic-comp acts on globally, not whatever the
       // per-workspace caches held.
-      if (!write_small_file(behavior_cfg, "Global")) return false;
-      if (!write_small_file(autotile_cfg, "false")) return false;
-      return true;
+      if (!write_small_file(behavior_cfg, "Global")) return tiling_disable_e::failed;
+      if (!write_small_file(autotile_cfg, "false")) return tiling_disable_e::failed;
+      return tiling_disable_e::disabled;
     }
 
     // Restore both `autotile` and `autotile_behavior` from their
@@ -2092,11 +2094,14 @@ namespace platf {
               BOOST_LOG(info) << "[evdi_grab] Keeping cosmic-comp autotile "
                                  "enabled for desktop-style session (app: "
                               << app << ")";
-            } else if (cosmic_tiling_disable()) {
+            } else if (auto tiling = cosmic_tiling_disable(); tiling == tiling_disable_e::disabled) {
               BOOST_LOG(info) << "[evdi_grab] Disabled cosmic-comp autotile "
                                  "for stream session (app: "
                               << app << ")";
               restore_guard.tiling_was_disabled = true;
+            } else if (tiling == tiling_disable_e::unchanged) {
+              BOOST_LOG(info) << "[evdi_grab] cosmic-comp autotile is already off; "
+                                 "tiling settings left unchanged";
             } else {
               BOOST_LOG(warning) << "[evdi_grab] Failed to disable cosmic-comp "
                                     "autotile (config path missing?) — "

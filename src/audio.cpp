@@ -27,7 +27,11 @@ namespace audio {
 
   static int start_audio_control(audio_ctx_t &ctx);
   static void stop_audio_control(audio_ctx_t &);
-  static std::string take_paused_sink();
+  struct paused_audio_t {
+    std::string sink;  ///< host sink to restore; empty when nothing is pending
+    std::unique_ptr<platf::audio_control_t> control;  ///< owns the virtual sinks
+  };
+  static paused_audio_t take_paused_audio();
   static void apply_surround_params(opus_stream_config_t &stream, const stream_params_t &params);
 
   int map_stream(int channels, bool quality);
@@ -295,7 +299,11 @@ namespace audio {
     // The default sink has not been replaced yet.
     ctx.restore_sink = false;
 
-    if (!(ctx.control = platf::audio_control())) {
+    // A paused session keeps its audio control, because that object owns
+    // the virtual sinks. Use it again; a second one would load the sinks twice.
+    auto paused = take_paused_audio();
+    ctx.control = paused.control ? std::move(paused.control) : platf::audio_control();
+    if (!ctx.control) {
       return 0;
     }
 
@@ -312,9 +320,9 @@ namespace audio {
     // host sink is the one that was held back, not the current default.
     // Put it back first, so that the new session starts from the same
     // state as a fresh one (it selects the virtual sink again if needed).
-    if (auto held = take_paused_sink(); !held.empty()) {
-      ctx.control->set_sink(held);
-      ctx.sink.host = std::move(held);
+    if (!paused.sink.empty()) {
+      ctx.control->set_sink(paused.sink);
+      ctx.sink.host = std::move(paused.sink);
     }
 
     fg.disable();
@@ -323,12 +331,15 @@ namespace audio {
 
   // Host sink that is held back while an app is paused (no client, app
   // still running). Empty when no restore is pending.
+  // The audio control is held too: it owns the virtual sinks, and they must
+  // exist for the whole pause. Without them the audio server moves the app
+  // to a real output at once.
   static std::mutex paused_sink_mutex;
-  static std::string paused_sink;
+  static paused_audio_t paused_audio;
 
-  std::string take_paused_sink() {
+  paused_audio_t take_paused_audio() {
     std::lock_guard lg {paused_sink_mutex};
-    return std::exchange(paused_sink, {});
+    return std::exchange(paused_audio, {});
   }
 
   // Restore the held-back host sink when the paused app ends (Quit, app
@@ -338,22 +349,26 @@ namespace audio {
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
     while (!shutdown_event->view(1s) && proc::proc.running() > 0) {
       std::lock_guard lg {paused_sink_mutex};
-      if (paused_sink.empty()) {
+      if (paused_audio.sink.empty()) {
         return;
       }
     }
 
-    auto sink = take_paused_sink();
-    if (sink.empty()) {
+    auto paused = take_paused_audio();
+    if (paused.sink.empty()) {
       return;
     }
 
     BOOST_LOG(info) << "Paused app ended. Restoring the host audio sink."sv;
-    if (auto control = platf::audio_control()) {
-      control->set_sink(sink);
-    } else {
-      BOOST_LOG(error) << "Couldn't restore the host audio sink ["sv << sink << "]: no audio control"sv;
+    if (!paused.control) {
+      paused.control = platf::audio_control();
     }
+    if (paused.control) {
+      paused.control->set_sink(paused.sink);
+    } else {
+      BOOST_LOG(error) << "Couldn't restore the host audio sink ["sv << paused.sink << "]: no audio control"sv;
+    }
+    // paused.control ends here and removes the virtual sinks.
   }
 
   void stop_audio_control(audio_ctx_t &ctx) {
@@ -375,7 +390,8 @@ namespace audio {
       BOOST_LOG(info) << "Session paused. Host audio stays on the virtual sink until the app ends."sv;
       {
         std::lock_guard lg {paused_sink_mutex};
-        paused_sink = sink;
+        paused_audio.sink = sink;
+        paused_audio.control = std::move(ctx.control);
       }
       std::thread(watch_paused_sink).detach();
       return;
