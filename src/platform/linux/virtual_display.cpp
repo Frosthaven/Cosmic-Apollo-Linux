@@ -477,6 +477,25 @@ namespace VDISPLAY {
     edid[block_size - 1] = 256 - checksum;
   }
 
+  // Blanking totals that create_detailed_timing_descriptor uses for a size.
+  static std::pair<uint32_t, uint32_t> classic_dtd_blanking(uint32_t width, uint32_t height) {
+    if (width == 3840 && height == 2160) return {560, 90};
+    if (width == 2560 && height == 1440) return {160, 44};
+    if (width == 1920 && height == 1080) return {280, 45};
+    if (width == 1280 && height == 720) return {370, 30};
+    return {static_cast<uint32_t>(width * 0.15), 45};
+  }
+
+  // The classic descriptor stores the pixel clock in 16 bits of 10 kHz
+  // (655.35 MHz at most). A large mode at a high refresh rate does not fit,
+  // for example 3024x1890 at 120 Hz. Such a mode needs a DisplayID block.
+  static bool classic_dtd_clock_fits(uint32_t width, uint32_t height, uint32_t refresh_rate) {
+    const auto [h_blank, v_blank] = classic_dtd_blanking(width, height);
+    const uint64_t clock_khz =
+      static_cast<uint64_t>(width + h_blank) * (height + v_blank) * refresh_rate / 1000;
+    return clock_khz <= 655350;
+  }
+
   static void create_detailed_timing_descriptor(unsigned char *dtd, uint32_t width, uint32_t height, uint32_t refresh_rate) {
     // Calculate timing parameters based on CVT (Coordinated Video Timings)
     // These are approximate values for common resolutions
@@ -800,9 +819,14 @@ namespace VDISPLAY {
     // Extension count: CEA-861 if >1080p, plus DisplayID if the cap fired.
     // DisplayID lets cosmic-comp see the original (uncapped) requested mode
     // for >4K resolutions that the base EDID's classic DTD can't represent.
-    bool needs_extension = (width > 1920 || height > 1080);
-    bool needs_displayid = (original_width > 0 && original_height > 0 &&
+    // Also DisplayID when the pixel clock of the mode does not fit in the
+    // classic descriptor: the base block then holds the same size at a
+    // lower rate, and the DisplayID block holds the requested rate.
+    const bool cap_fired = (original_width > 0 && original_height > 0 &&
                             (original_width != width || original_height != height));
+    bool needs_displayid = cap_fired || !classic_dtd_clock_fits(width, height, refresh_rate);
+    // The DisplayID block is at a fixed slot after the CEA-861 block.
+    bool needs_extension = (width > 1920 || height > 1080) || needs_displayid;
     uint8_t ext_count = 0;
     if (needs_extension) ext_count++;
     if (needs_displayid) ext_count++;
@@ -858,7 +882,8 @@ namespace VDISPLAY {
     // happens in practice because the >4K cap implies width > 1920.
     if (needs_displayid) {
       emit_displayid_extension_block(&edid[256],
-                                      original_width, original_height,
+                                      cap_fired ? original_width : width,
+                                      cap_fired ? original_height : height,
                                       refresh_rate);
     }
 
@@ -872,10 +897,12 @@ namespace VDISPLAY {
   // as width/height) plus the original requested dims.
   static unsigned int edid_size_for(uint32_t edid_width, uint32_t edid_height,
                                      uint32_t original_width,
-                                     uint32_t original_height) {
+                                     uint32_t original_height,
+                                     uint32_t refresh_rate) {
     unsigned int size = (edid_width > 1920 || edid_height > 1080) ? 256 : 128;
-    if (original_width > 0 && original_height > 0 &&
-        (original_width != edid_width || original_height != edid_height)) {
+    const bool cap_fired = original_width > 0 && original_height > 0 &&
+                           (original_width != edid_width || original_height != edid_height);
+    if (cap_fired || !classic_dtd_clock_fits(edid_width, edid_height, refresh_rate)) {
       size = 384;
     }
     return size;
@@ -1215,7 +1242,7 @@ namespace VDISPLAY {
           unsigned char *edid = generate_edid_for_resolution(width, height, fps_hz,
                                                               original_width, original_height);
           unsigned int edid_size = edid_size_for(width, height,
-                                                  original_width, original_height);
+                                                  original_width, original_height, fps_hz);
           BOOST_LOG(info) << "[VDISPLAY] Connecting EDID " << width << "x" << height
                           << " (" << edid_size << " bytes"
                           << (edid_size == 384 ? ", with DisplayID for original "
@@ -1241,7 +1268,7 @@ namespace VDISPLAY {
         unsigned char *edid = generate_edid_for_resolution(width, height, fps_hz,
                                                             original_width, original_height);
         unsigned int edid_size = edid_size_for(width, height,
-                                                original_width, original_height);
+                                                original_width, original_height, fps_hz);
         BOOST_LOG(info) << "[VDISPLAY] Reconnecting EDID " << width << "x" << height
                         << " (new first session)";
         evdi.connect(shared_evdi.handle, edid, edid_size, 0);
@@ -1375,7 +1402,7 @@ namespace VDISPLAY {
                                                               original_width, original_height);
           unsigned int edid_size = edid_size_for(static_cast<uint32_t>(width),
                                                   static_cast<uint32_t>(height),
-                                                  original_width, original_height);
+                                                  original_width, original_height, refresh_hz);
           BOOST_LOG(info) << "[VDISPLAY] Reconnecting with " << edid_size << "-byte EDID for " << width << "x" << height;
           evdi.connect(vdinfo.handle, edid, edid_size, 0);
         }
