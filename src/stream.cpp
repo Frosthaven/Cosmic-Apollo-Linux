@@ -1954,8 +1954,14 @@ namespace stream {
   namespace session {
     std::atomic_uint running_sessions;
 
+    std::atomic_uint started_sessions;
+
     unsigned int active_session_count() {
       return running_sessions.load(std::memory_order_acquire);
+    }
+
+    unsigned int started_session_count() {
+      return started_sessions.load(std::memory_order_acquire);
     }
 
     state_e state(session_t &session) {
@@ -2136,6 +2142,7 @@ namespace stream {
       session.state.store(state_e::RUNNING, std::memory_order_relaxed);
 
       // If this is the first session, invoke the platform callbacks
+      ++started_sessions;
       if (++running_sessions == 1) {
         platf::streaming_will_start();
         proc::proc.resume();

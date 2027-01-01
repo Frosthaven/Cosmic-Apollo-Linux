@@ -1648,7 +1648,15 @@ namespace platf {
             // proven systemctl-restart path so the user isn't stuck.
             // Either way state files persisted at disable time drive the
             // restore — same data feeds both paths.
-            std::thread([split = this->split]() {
+            // A new session is detected by this counter, not by
+            // active_session_count(): the ending session can still be
+            // counted when the thread makes its first check, and that
+            // looked like a new session and cancelled the restore.
+            std::thread([split = this->split,
+                         started_at_teardown = stream::session::started_session_count()]() {
+              auto new_session_started = [started_at_teardown]() {
+                return stream::session::started_session_count() != started_at_teardown;
+              };
               // Serialize against the split-disable train. abort_requested
               // (set just above) makes it wind down at its next check point,
               // so this is normally a no-op or a short wait. The bound is
@@ -1670,7 +1678,7 @@ namespace platf {
                   // Same hand-off rule as the poll loop below: if a new
                   // client connected while we were waiting, it owns the EVDI
                   // now and the restore belongs to its destructor.
-                  if (stream::session::active_session_count() > 0) {
+                  if (new_session_started()) {
                     BOOST_LOG(info) << "[evdi_grab] New session started while "
                                        "waiting for the split-disable thread "
                                        "— aborting in-process restore";
@@ -1716,12 +1724,8 @@ namespace platf {
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));
 
                 // Abort if a new client connected after we spawned this
-                // thread. session::join decrements running_sessions
-                // AFTER videoThread.join returns (i.e. after we
-                // detached this thread), so by the time we run, the
-                // counter is 0 if no one else connected. A nonzero
-                // value here means a new session is live and owns the
-                // EVDI now. Continuing would either:
+                // thread. A new session is live and owns the EVDI now.
+                // Continuing would either:
                 //   - keep polling for an EVDI that's intentionally
                 //     active for the new session (never sees disabled,
                 //     hits the 8s fallback, systemctl restarts apollo,
@@ -1735,7 +1739,7 @@ namespace platf {
                 // Hand off cleanly: state files stay on disk for the
                 // NEW session's destructor (or apollo startup recovery
                 // if it crashes) to handle.
-                if (stream::session::active_session_count() > 0) {
+                if (new_session_started()) {
                   BOOST_LOG(info) << "[evdi_grab] New session started while "
                                   << "restore thread was polling — aborting "
                                   << "in-process restore; new session now "

@@ -70,5 +70,13 @@ namespace stream {
      *        client is still streaming besides me".
      */
     unsigned int active_session_count();
+
+    /**
+     * @brief Lock-free count of all sessions started since process start.
+     *        It never goes down. A change between two reads means a new
+     *        session started, which active_session_count() cannot show
+     *        while the ending session is still counted.
+     */
+    unsigned int started_session_count();
   }  // namespace session
 }  // namespace stream
