@@ -11,6 +11,7 @@
  */
 
 // standard includes
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -491,7 +492,6 @@ namespace VDISPLAY {
       h_sync = 88;
       v_front = 8;
       v_sync = 10;
-      pixel_clock_khz = 533250; // 533.25 MHz
     } else if (width == 2560 && height == 1440) {
       // 1440p @ 60Hz
       h_blank = 160;
@@ -500,7 +500,6 @@ namespace VDISPLAY {
       h_sync = 32;
       v_front = 3;
       v_sync = 5;
-      pixel_clock_khz = 241500; // 241.5 MHz
     } else if (width == 1920 && height == 1080) {
       // 1080p @ 60Hz
       h_blank = 280;
@@ -509,7 +508,6 @@ namespace VDISPLAY {
       h_sync = 44;
       v_front = 4;
       v_sync = 5;
-      pixel_clock_khz = 148500; // 148.5 MHz
     } else if (width == 1280 && height == 720) {
       // 720p @ 60Hz
       h_blank = 370;
@@ -518,13 +516,9 @@ namespace VDISPLAY {
       h_sync = 40;
       v_front = 5;
       v_sync = 5;
-      pixel_clock_khz = 74250; // 74.25 MHz
     } else {
       // Generic calculation for other resolutions
-      // Using simplified CVT formula
-      double h_period = (1000000.0 / refresh_rate - 550) / (height + 3);
-      double h_total = width + (width * 0.15); // ~15% horizontal blanking
-      pixel_clock_khz = static_cast<uint32_t>((h_total / h_period) * 1000);
+      // About 15% horizontal blanking
       h_blank = static_cast<uint32_t>(width * 0.15);
       v_blank = 45;
       h_front = h_blank / 4;
@@ -536,8 +530,17 @@ namespace VDISPLAY {
     uint32_t h_active = width;
     uint32_t v_active = height;
 
-    // Pixel clock in 10kHz units
-    uint16_t pixel_clock = pixel_clock_khz / 10;
+    // The refresh rate that the compositor sees is pixel clock / (h_total * v_total).
+    // Derive the clock from the totals, so that the mode is exactly the
+    // requested rate. The approximate clocks above gave, for example,
+    // 60.711 Hz for a 60 Hz request. The field has 16 bits: a clock that
+    // does not fit is capped.
+    const uint64_t exact_clock_khz =
+      static_cast<uint64_t>(width + h_blank) * (height + v_blank) * refresh_rate / 1000;
+    pixel_clock_khz = static_cast<uint32_t>(std::min<uint64_t>(exact_clock_khz, 655350));
+
+    // Pixel clock in 10kHz units, rounded to nearest
+    uint16_t pixel_clock = static_cast<uint16_t>(std::min<uint32_t>((pixel_clock_khz + 5) / 10, 65535));
 
     // Detailed Timing Descriptor format (18 bytes)
     dtd[0] = pixel_clock & 0xFF;
@@ -557,12 +560,11 @@ namespace VDISPLAY {
     dtd[11] = (((h_front >> 8) & 0x03) << 6) | (((h_sync >> 8) & 0x03) << 4) |
               (((v_front >> 4) & 0x03) << 2) | ((v_sync >> 4) & 0x03);
 
-    // Physical size (approximate based on 27" diagonal for 4K, scaled for others)
-    uint32_t h_size_mm = (width * 600) / 3840;  // 600mm for 4K width
-    uint32_t v_size_mm = (height * 340) / 2160; // 340mm for 4K height
-    dtd[12] = h_size_mm & 0xFF;
-    dtd[13] = v_size_mm & 0xFF;
-    dtd[14] = ((h_size_mm >> 8) & 0x0F) << 4 | ((v_size_mm >> 8) & 0x0F);
+    // Physical size: 0 x 0 mm. A virtual display has no size, and a
+    // compositor can tell it from a real monitor by this.
+    dtd[12] = 0;
+    dtd[13] = 0;
+    dtd[14] = 0;
 
     dtd[15] = 0; // No border
     dtd[16] = 0; // No border
@@ -739,9 +741,10 @@ namespace VDISPLAY {
     // Video input: Digital, 8-bit color, DisplayPort
     edid[20] = 0xB5;
 
-    // Screen size (cm) - approximate for 27"
-    edid[21] = 60; // 60 cm wide
-    edid[22] = 34; // 34 cm tall
+    // Screen size (cm): 0 x 0 = undefined. This marks the display as
+    // virtual (see the detailed timing descriptor).
+    edid[21] = 0;
+    edid[22] = 0;
 
     // Gamma (2.2)
     edid[23] = 0x78;

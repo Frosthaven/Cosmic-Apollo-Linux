@@ -411,6 +411,17 @@ namespace platf {
       //
       // cosmic-comp's defaults when config files are missing:
       // autotile=true, autotile_behavior=PerWorkspace.
+
+      // Autotile is already off and no earlier disable is pending: the new
+      // EVDI workspace starts untiled, so there is nothing to change. The
+      // Global flip below would untile every workspace, and the restore
+      // cannot bring back workspaces that the user tiled one by one.
+      if (::access(autotile_state.c_str(), F_OK) != 0 &&
+          ::access(behavior_state.c_str(), F_OK) != 0 &&
+          read_small_file(autotile_cfg).rfind("false", 0) == 0) {
+        return true;
+      }
+
       if (::access(autotile_state.c_str(), F_OK) != 0) {
         std::string current_autotile = read_small_file(autotile_cfg);
         if (current_autotile.empty()) current_autotile = "true";
