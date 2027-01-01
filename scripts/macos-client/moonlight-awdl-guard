@@ -7,13 +7,13 @@
 # Runs as root from the LaunchDaemon local.moonlight-awdl-guard.
 downed=0
 while true; do
-  if pgrep -xq Moonlight; then
-    if ifconfig awdl0 2>/dev/null | grep -q "status: active"; then
-      ifconfig awdl0 down
+  if /usr/bin/pgrep -xq Moonlight; then
+    if /sbin/ifconfig awdl0 2>/dev/null | grep -q "status: active"; then
+      /sbin/ifconfig awdl0 down
     fi
     downed=1
   elif [ "$downed" = 1 ]; then
-    ifconfig awdl0 up
+    /sbin/ifconfig awdl0 up
     downed=0
   fi
   sleep 2
