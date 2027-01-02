@@ -524,6 +524,12 @@ namespace platf {
         // is read at startup by audio_startup_recovery() and restored.
         if (sink.rfind("sink-sunshine-", 0) == 0) {
           auto current = get_default_sink_name();
+          // On resume the host sink is set a moment before this call, and
+          // the server can still report the virtual sink as default. That
+          // call also removed the file. Use the sink that was set last.
+          if (current.empty() || current.rfind("sink-sunshine-", 0) == 0) {
+            current = requested_sink;
+          }
           if (!current.empty() && current.rfind("sink-sunshine-", 0) != 0) {
             const char *home = std::getenv("HOME");
             if (home) {
